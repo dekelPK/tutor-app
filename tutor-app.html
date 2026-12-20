@@ -3832,8 +3832,13 @@ function openRejectBookingModal(id) {
 function showBookingDecisionToast(item, s, approved) {
   const intl = phoneToIntl(s?.phone);
   const [y, m, d] = item.date.split('-');
+  // How many back-to-back lessons and the full time range (start → end).
+  const units = (approved ? item.durationHours : item.units) || 1;
+  const mins = Math.round(units * lessonUnitMinutes(item, s));
+  const endMin = timeToMin(item.time) + mins;
+  const endTime = `${String(Math.floor(endMin / 60) % 24).padStart(2, '0')}:${String(endMin % 60).padStart(2, '0')}`;
   const msg = approved
-    ? `היי ${s?.name || ''} 😊\nה${t('appointment')} ב-${d}/${m} בשעה ${item.time} אושר ✅\nנתראה!`
+    ? `היי ${s?.name || ''} 😊\n${units > 1 ? `${units} ${t('appointments')} ברצף אושרו` : `ה${t('appointment')} אושר`} ✅\nב-${d}/${m}, מ-${item.time} עד ${endTime}\nנתראה!`
     : `היי ${s?.name || ''},\nלצערי המועד ${d}/${m} בשעה ${item.time} לא מתאים.${item.rejectReason ? `\n${item.rejectReason}` : ''}\nאפשר לבחור מועד אחר בקישור 🙏`;
   const toastEl = document.getElementById('toast');
   const btnStyle = 'background:var(--bg);border:1px solid var(--border);color:var(--text);padding:3px 10px;border-radius:6px;cursor:pointer;font-size:12.5px;font-family:inherit;margin-top:6px;margin-inline-end:4px;font-weight:600';
@@ -3861,6 +3866,13 @@ const AV_NOTICE = [[0, 'ללא'], [2, '2 שע׳'], [12, '12 שע׳'], [24, 'יו
 const AV_HORIZON = [[7, 'שבוע'], [14, 'שבועיים'], [21, '3 שבועות'], [30, 'חודש'], [60, 'חודשיים']];
 const AV_STEP = [[15, '15 דק׳'], [30, '30 דק׳'], [60, 'שעה']];
 
+// Dates that already passed are dead weight — drop them whenever the modal opens or saves.
+function avPruneOld(d) {
+  const today = isoDate(new Date());
+  d.extraSlots = d.extraSlots.filter(e => !e.date || e.date >= today);
+  d.blockedDates = d.blockedDates.filter(b => !b || b >= today);
+}
+
 function openAvailabilityModal() {
   const src = _bookingSettings || {};
   _availDraft = {
@@ -3872,6 +3884,7 @@ function openAvailabilityModal() {
     horizonDays: src.horizonDays ?? 21,
     stepMinutes: src.stepMinutes ?? 30,
   };
+  avPruneOld(_availDraft);
   openModal(`זמינות ל${t('clients')}`, '<div id="av-root"></div>', saveAvailability);
   const saveBtn = document.getElementById('modal-save-btn');
   if (saveBtn) saveBtn.textContent = 'שמירת זמינות';
@@ -3880,6 +3893,7 @@ function openAvailabilityModal() {
 
 async function saveAvailability() {
   const d = _availDraft;
+  avPruneOld(d);
   const bad = d.windows.concat(d.extraSlots).find(w => !w.start || !w.end || w.start >= w.end);
   if (bad) { showToast('בכל חלון זמן שעת הסיום צריכה להיות אחרי שעת ההתחלה', 'error'); return; }
   if (d.extraSlots.some(e => !e.date)) { showToast('נא לבחור תאריך לכל מועד נוסף', 'error'); return; }
@@ -3890,6 +3904,53 @@ async function saveAvailability() {
   _bookingSettings = await apiCall('PUT', '/api/booking-settings', settings);
   closeModal();
   showToast(settings.enabled ? `הזמינות נשמרה — ה${t('clients')} יכולים לבקש ${t('appointment')} בקישור ✓` : 'הזמינות נשמרה (קביעה עצמית כבויה)');
+  if (settings.enabled && getStudents().some(s => s.isActive !== false)) setTimeout(openAvailabilityNotifyModal, 400);
+}
+
+// ── After saving availability: pick students (multi-select) and tell them ──
+function openAvailabilityNotifyModal() {
+  const students = getStudents().filter(s => s.isActive !== false);
+  const rows = students.map(s => {
+    const ok = !!phoneToIntl(s.phone);
+    return `<label class="av-notify-row" style="display:flex;align-items:center;gap:10px;padding:8px 4px;border-bottom:1px solid var(--border);${ok ? '' : 'opacity:.5'}">
+      <input type="checkbox" class="av-notify-cb" value="${s.id}" ${ok ? 'checked' : 'disabled'}>
+      <span style="flex:1">${escapeHtml(s.name)}</span>${ok ? '' : '<span class="text-muted" style="font-size:12px">אין טלפון</span>'}
+    </label>`;
+  }).join('');
+  openModal(`📣 עדכון זמינות ל${t('clients')}`, `
+    <p style="font-size:13.5px;margin-bottom:10px">רוצה לעדכן את ה${t('clients')} שיש זמנים חדשים? בחרי למי לשלוח הודעת ווצאפ עם הקישור שלהם.</p>
+    <label style="display:flex;align-items:center;gap:10px;padding:6px 4px;font-weight:600">
+      <input type="checkbox" id="av-notify-all" checked onchange="document.querySelectorAll('.av-notify-cb:not(:disabled)').forEach(c=>c.checked=this.checked)"> בחירת הכל
+    </label>${rows}`, null);
+  const footer = document.getElementById('modal-footer');
+  footer.innerHTML = `<button class="btn btn-ghost" onclick="closeModal()">לא עכשיו</button>
+    <button class="btn btn-primary" onclick="avNotifyPrepare()">המשך</button>`;
+  footer.style.display = 'flex';
+}
+
+// Browsers block several wa.me windows opened from one click, so each selected
+// student gets their own send button (each click is a fresh user gesture).
+async function avNotifyPrepare() {
+  const ids = [...document.querySelectorAll('.av-notify-cb:checked')].map(c => c.value);
+  if (!ids.length) { showToast(`בחרי לפחות ${t('client')} אחד`, 'warning'); return; }
+  showLoading();
+  const items = [];
+  for (const id of ids) {
+    const s = getStudentById(id);
+    try {
+      const r = await apiCall('GET', `/api/students/${id}/share-link`);
+      const msg = `היי ${s.name} 😊\nעדכנתי זמנים פנויים ל${t('appointments')} — אפשר לבחור מועד בקישור:\n${location.origin}/portal/${r.token}`;
+      items.push({ id, name: s.name, wa: `https://wa.me/${phoneToIntl(s.phone)}?text=${encodeURIComponent(msg)}` });
+    } catch (e) { /* skip this one */ }
+  }
+  hideLoading();
+  window._avNotifyItems = items;
+  document.getElementById('modal-body').innerHTML = `
+    <p style="font-size:13.5px;margin-bottom:10px">לחצי על כל שם כדי לפתוח את ההודעה בווצאפ:</p>
+    ${items.map((it, i) => `<button class="btn btn-ghost" id="av-wa-${i}" style="display:flex;width:100%;justify-content:space-between;margin-bottom:6px"
+      onclick="window.open(window._avNotifyItems[${i}].wa,'_blank');this.querySelector('span:last-child').textContent='✓ נשלח'"><span>${escapeHtml(it.name)}</span><span>💬 שליחה</span></button>`).join('')}`;
+  const footer = document.getElementById('modal-footer');
+  footer.innerHTML = '<button class="btn btn-primary" onclick="closeModal()">סיום</button>';
 }
 
 function avMinutes(w) { return Math.max(0, timeToMin(w.end) - timeToMin(w.start)); }
