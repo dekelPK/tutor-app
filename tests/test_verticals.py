@@ -417,6 +417,21 @@ class MigrationAndApiTests(unittest.TestCase):
         self.assertEqual(c.put('/api/payments/p1', json={'id': 'p1', 'studentId': 's1', 'date': '2026-10-01', 'amount': 300, 'receiptAmount': 300, 'receiptNo': '17'}).status_code, 200)
         self.assertEqual(c.get('/api/payments').json[0]['receiptAmount'], 300)
 
+    def test_ontime_cron_endpoint_needs_secret_and_known_job(self):
+        c = self.client
+        self.assertEqual(c.get('/api/cron/run/lessons').status_code, 401)
+        tok = self.app_mod.CRON_SECRET
+        self.assertEqual(c.get(f'/api/cron/run/nope?token={tok}').status_code, 404)
+        calls = []
+        orig = self.app_mod.trigger_github_workflow
+        self.app_mod.trigger_github_workflow = lambda wf, inputs: (calls.append(wf) or (True, None))
+        try:
+            r = c.get(f'/api/cron/run/lessons?token={tok}')
+        finally:
+            self.app_mod.trigger_github_workflow = orig
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(calls, ['daily-lesson-reminders.yml'])
+
     def test_landing_is_seo_ready(self):
         c = self.app_mod.app.test_client()
         html = c.get('/welcome', headers={'Host': 'luzi.example.com', 'X-Forwarded-Proto': 'https'}).get_data(as_text=True)

@@ -823,6 +823,26 @@ def push_booking_notice():
                     'title': f"🗓️ בקשה חדשה ל{bt.t('appointment')}",
                     'body': f"{name} מבקש/ת {what} ב-{when}. {bt.g('לחצי', 'לחץ')} לאישור."})
 
+# ── On-time reminders ─────────────────────────────────────────────────────────
+# GitHub's own cron is best-effort and often starts hours late (the 06:00 runs
+# were landing around 13:00 Israel time). A free external pinger (cron-job.org)
+# calls this endpoint at an exact local time instead; we then dispatch the
+# workflow, which starts within seconds. Only CRON_SECRET is held by the pinger
+# — the GitHub token stays on this server.
+ONTIME_WORKFLOWS = {'lessons': 'daily-lesson-reminders.yml', 'exams': 'exam-reminders.yml'}
+
+@app.route('/api/cron/run/<name>', methods=['GET', 'POST'])
+def cron_run(name):
+    if request.args.get('token') != CRON_SECRET:
+        return jsonify({'error': 'Unauthorized'}), 401
+    wf = ONTIME_WORKFLOWS.get(name)
+    if not wf:
+        return jsonify({'error': 'unknown job'}), 404
+    ok, err = trigger_github_workflow(wf, {})
+    if err is not None:
+        return err
+    return jsonify({'ok': bool(ok), 'workflow': wf}), (200 if ok else 502)
+
 # ── Daily DB backup ───────────────────────────────────────────────────────────
 # PythonAnywhere's free tier doesn't include Scheduled Tasks (that needs a
 # paid plan), so this is triggered the same way as everything else that needs
